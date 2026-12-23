@@ -1,5 +1,6 @@
 """Retain one ordinary theme in verified Edge builds (Windows x64)."""
 import argparse
+import bisect
 from contextlib import contextmanager
 import ctypes as c
 from ctypes import wintypes as w
@@ -7,6 +8,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -25,12 +27,21 @@ class EdgeBuild:
     legacy_notification: tuple[int, bytes] | None = None
 
 
+class UnsupportedBuildError(RuntimeError):
+    """Raised when an Edge DLL fails verification and must not be patched."""
+
+
 BUILDS = {
     '139.0.3405.111': EdgeBuild(
         '3e9aa6cff358d7c6dd954b7a86b54ebe7c5ea08b63acecb373f88418d63687ba',
         0x3ECEFF0, 0x3ECF210, 0x6D5BCF0,
         bytes.fromhex('4157415641554154565755534881ecb8000000'),
         (0x9FEE9C0, bytes.fromhex('41565657534883ec68')),
+    ),
+    '144.0.3719.128': EdgeBuild(
+        '95c4f19f35925d9ff2a3cde7496f91eda63cefe9ab1b90e04408ec7690e9de63',
+        0x3CFB576, 0x3CFB60A, 0x736A608,
+        bytes.fromhex('488b8c24a80000004831e1e8aacc5aff'),
     ),
     '156.0.4314.84': EdgeBuild(
         '165bf73ec52fde3e1127f982d89aef52c908b446c4dfae7881a5ea8cb5d7fa2f',
@@ -43,6 +54,13 @@ BUILDS = {
         bytes.fromhex('488b8c24c80000004831e1e8b3e34eff'),
     ),
 }
+
+UNINSTALL_TYPE_MARKER = b'Extensions.UninstallType\x00'
+ORPHANED_THEME_REASON_MOV = b'\x41\xb8\x07\x00\x00\x00'
+RIP_LEA_RE = re.compile(rb'[\x48\x4c]\x8d[\x05\x0d\x15\x1d\x25\x2d\x35\x3d]....', re.S)
+RDX_SETUP_RE = re.compile(rb'(?:\x48\x89[\xc2\xca\xd2\xda\xe2\xea\xf2\xfa]|\x4c\x89[\xc2\xca\xd2\xda\xe2\xea\xf2\xfa]|\x48\x8d[\x10-\x17\x50-\x57\x90-\x97])', re.S)
+ZERO_R9_RE = re.compile(rb'(?:\x45[\x31\x33]\xc9|\x41\xb9\x00\x00\x00\x00)', re.S)
+STRING_STRIDE_RE = re.compile(rb'[\x48\x49]\x83[\xc0-\xc7]\x18', re.S)
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / '.native-host' / 'retention.json'
 DEFAULT_EXE = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft/Edge/Application/msedge.exe'
@@ -233,21 +251,207 @@ def build_stub(theme_id, uninstall_address):
     return bytes(stub)
 
 
-def original_bytes(dll):
-    stat = dll.stat()
-    return verified_binary(str(dll.resolve()), stat.st_size, stat.st_mtime_ns)
+def _parse_pe64(mm):
+    size = len(mm)
+    if size < 0x100 or mm[:2] != b'MZ':
+        return None
+    pe = struct.unpack_from('<I', mm, 0x3c)[0]
+    if pe + 24 + 160 > size or mm[pe:pe + 4] != b'PE\x00\x00':
+        return None
+    machine, num_sections = struct.unpack_from('<HH', mm, pe + 4)
+    optional_size = struct.unpack_from('<H', mm, pe + 20)[0]
+    if machine != 0x8664 or optional_size < 144 or pe + 24 + optional_size + num_sections * 40 > size:
+        return None
+    if struct.unpack_from('<H', mm, pe + 24)[0] != 0x20b:
+        return None
+    num_dirs = struct.unpack_from('<I', mm, pe + 24 + 108)[0]
+    if num_dirs <= 3:
+        return None
+    exc_rva, exc_size = struct.unpack_from('<II', mm, pe + 24 + 112 + 3 * 8)
+    sections = []
+    sec_off = pe + 24 + optional_size
+    for index in range(num_sections):
+        header = mm[sec_off + index * 40:sec_off + (index + 1) * 40]
+        name = header[:8].rstrip(b'\x00').decode('latin1')
+        virtual_size, virtual_addr, raw_size, raw_offset = struct.unpack_from('<IIII', header, 8)
+        if raw_offset + raw_size <= size:
+            sections.append((name, virtual_addr, virtual_size, raw_offset, raw_size))
+    return sections, exc_rva, exc_size
 
 
-@lru_cache(maxsize=2)
-def verified_binary(path, size, modified):
-    dll = Path(path)
-    version = dll.parent.name
-    build = BUILDS.get(version)
-    if build is None:
-        raise RuntimeError(f'Unsupported Edge build {version}; no process memory was changed.')
-    with dll.open('rb') as f:
-        if hashlib.file_digest(f, 'sha256').hexdigest() != build.sha256:
-            raise RuntimeError('Unsupported Edge DLL hash; no process memory was changed.')
+def discover_edge_build(dll, digest):
+    """Locate the orphaned-theme UninstallExtension call in an x64 Edge DLL via strict unique anchors."""
+    if dll.stat().st_size < 0x100:
+        return None
+    with dll.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        parsed = _parse_pe64(mm)
+        if parsed is None:
+            return None
+        sections, exc_rva, exc_size = parsed
+
+        def rva_to_off(rva):
+            for _, va, _vs, roff, rsize in sections:
+                if va <= rva < va + rsize:
+                    return roff + (rva - va)
+            return None
+
+        def off_to_rva(off):
+            for _, va, _vs, roff, rsize in sections:
+                if roff <= off < roff + rsize:
+                    return va + (off - roff)
+            return None
+
+        if not exc_rva or exc_size < 12:
+            return None
+        exc_off = rva_to_off(exc_rva)
+        if exc_off is None or exc_off + exc_size > len(mm):
+            return None
+        funcs = [(b, e) for b, e, _ in struct.iter_unpack('<III', mm[exc_off:exc_off + (exc_size // 12) * 12])
+                 if b and e > b]
+        if not funcs:
+            return None
+        funcs.sort()
+        starts = [b for b, _ in funcs]
+
+        def scope(rva):
+            idx = bisect.bisect_right(starts, rva) - 1
+            return funcs[idx] if idx >= 0 and rva < funcs[idx][1] else None
+
+        marker_rvas = set()
+        cursor = 0
+        while True:
+            hit = mm.find(UNINSTALL_TYPE_MARKER, cursor)
+            if hit < 0:
+                break
+            rva = off_to_rva(hit)
+            if rva is not None:
+                marker_rvas.add(rva)
+            cursor = hit + 1
+        if not marker_rvas:
+            return None
+
+        text_sec = next((s for s in sections if s[0] == '.text'), None)
+        if text_sec is None:
+            return None
+        _, text_rva, _, text_off, text_rsize = text_sec
+        text_end = text_off + text_rsize
+
+        @lru_cache(maxsize=64)
+        def is_uninstall_extension(callee_start, callee_end):
+            c_off = rva_to_off(callee_start)
+            c_len = callee_end - callee_start
+            if c_off is None or c_len <= 0 or c_off + c_len > len(mm):
+                return False
+            c_bytes = mm[c_off:c_off + c_len]
+            for lm in RIP_LEA_RE.finditer(c_bytes):
+                at = callee_start + lm.start()
+                dst = at + 7 + struct.unpack_from('<i', lm.group(), 3)[0]
+                if dst in marker_rvas:
+                    return True
+            return False
+
+        candidates = {}
+        scan = text_off
+        while scan < text_end:
+            pos = mm.find(ORPHANED_THEME_REASON_MOV, scan, text_end)
+            if pos < 0:
+                break
+            scan = pos + 1
+            mov_rva = text_rva + (pos - text_off)
+            caller_fn = scope(mov_rva)
+            if caller_fn is None:
+                continue
+            caller_start, caller_end = caller_fn
+            caller_start_off = rva_to_off(caller_start)
+            caller_end_off = rva_to_off(caller_end - 1)
+            if caller_start_off is None or caller_end_off is None:
+                continue
+            caller_end_off += 1
+            call_search_start = pos + len(ORPHANED_THEME_REASON_MOV)
+            call_search_end = min(caller_end_off - 4, call_search_start + 28)
+            if call_search_start >= call_search_end:
+                continue
+            for rel_pos in range(call_search_start, call_search_end):
+                if mm[rel_pos] != 0xe8:
+                    continue
+                call_rva = text_rva + (rel_pos - text_off)
+                if call_rva in candidates:
+                    continue
+                callee_rva = call_rva + 5 + struct.unpack_from('<i', mm, rel_pos + 1)[0]
+                callee_fn = scope(callee_rva)
+                if callee_fn is None or callee_fn[0] != callee_rva:
+                    continue
+                if not is_uninstall_extension(callee_fn[0], callee_fn[1]):
+                    continue
+                pre_start = max(caller_start_off, rel_pos - 32)
+                pre_window = mm[pre_start:rel_pos]
+                if not ZERO_R9_RE.search(pre_window) or not RDX_SETUP_RE.search(pre_window):
+                    continue
+                post_end = min(caller_end_off, rel_pos + 5 + 40)
+                post_window = mm[rel_pos + 5:post_end]
+                if not STRING_STRIDE_RE.search(post_window):
+                    continue
+                candidates[call_rva] = (caller_start, caller_end, call_rva, callee_rva)
+
+        if len(candidates) != 1:
+            return None
+        collector_rva, collector_end, call_rva, uninstall_rva = next(iter(candidates.values()))
+        if collector_end - collector_rva < 16:
+            return None
+        collector_off = rva_to_off(collector_rva)
+        if collector_off is None:
+            return None
+        collector_prefix = bytes(mm[collector_off:collector_off + 16])
+        return EdgeBuild(digest, collector_rva, call_rva, uninstall_rva, collector_prefix)
+
+
+def _load_cached_build(cache_path, version, digest):
+    if not cache_path or not cache_path.is_file():
+        return None
+    try:
+        entries_map = json.loads(cache_path.read_text('utf-8'))
+        item = entries_map.get(version)
+        if not isinstance(item, dict) or item.get('sha256') != digest:
+            return None
+        return EdgeBuild(
+            digest,
+            int(item['collector_rva']),
+            int(item['call_rva']),
+            int(item['uninstall_rva']),
+            bytes.fromhex(item['collector_prefix']),
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _save_cached_build(cache_path, version, build):
+    if not cache_path:
+        return
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = {}
+        if cache_path.is_file():
+            try:
+                loaded = json.loads(cache_path.read_text('utf-8'))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except (OSError, ValueError):
+                existing = {}
+        existing[version] = {
+            'sha256': build.sha256,
+            'collector_rva': build.collector_rva,
+            'call_rva': build.call_rva,
+            'uninstall_rva': build.uninstall_rva,
+            'collector_prefix': build.collector_prefix.hex(),
+        }
+        tmp = cache_path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(existing, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        tmp.replace(cache_path)
+    except OSError:
+        pass
+
+
+def _verify_build_in_dll(dll, build):
     with dll.open('rb') as f:
         f.seek(0x3c)
         pe = struct.unpack('<I', f.read(4))[0]
@@ -263,16 +467,58 @@ def verified_binary(path, size, modified):
             if virtual <= build.collector_rva < virtual + size:
                 raw = offset + build.collector_rva - virtual
         if raw is None:
-            raise RuntimeError('Verified function is outside the image sections.')
+            raise UnsupportedBuildError('Verified function is outside the image sections.')
         f.seek(raw)
         prefix = f.read(64)
         if not prefix.startswith(build.collector_prefix):
-            raise RuntimeError('Unsupported theme collector signature.')
+            raise UnsupportedBuildError('Unsupported theme collector signature.')
         f.seek(raw + build.call_rva - build.collector_rva)
         call = f.read(5)
         if call[0] != 0xe8 or build.call_rva + 5 + struct.unpack_from('<i', call, 1)[0] != build.uninstall_rva:
-            raise RuntimeError('Unsupported theme collector call site.')
+            raise UnsupportedBuildError('Unsupported theme collector call site.')
+    return prefix, call
+
+
+def resolve_binary(dll, cache_path=None):
+    stat = dll.stat()
+    cache_key = str(cache_path.resolve()) if cache_path else None
+    return verified_binary(str(dll.resolve()), stat.st_size, stat.st_mtime_ns, cache_key)
+
+
+def original_bytes(dll, cache_path=None):
+    build, prefix, call, _resolution = resolve_binary(dll, cache_path=cache_path)
     return build, prefix, call
+
+
+@lru_cache(maxsize=4)
+def verified_binary(path, size, modified, cache_path_str=None):
+    dll = Path(path)
+    cache_path = Path(cache_path_str) if cache_path_str else None
+    version = dll.parent.name
+    with dll.open('rb') as f:
+        digest = hashlib.file_digest(f, 'sha256').hexdigest()
+
+    builtin = BUILDS.get(version)
+    if builtin is not None:
+        if digest != builtin.sha256:
+            raise UnsupportedBuildError('Unsupported Edge DLL hash; no process memory was changed.')
+        prefix, call = _verify_build_in_dll(dll, builtin)
+        return builtin, prefix, call, 'builtin'
+
+    cached = _load_cached_build(cache_path, version, digest)
+    if cached is not None:
+        try:
+            prefix, call = _verify_build_in_dll(dll, cached)
+            return cached, prefix, call, 'cached'
+        except UnsupportedBuildError:
+            pass
+
+    discovered = discover_edge_build(dll, digest)
+    if discovered is None:
+        raise UnsupportedBuildError(f'Unsupported Edge build {version}; no process memory was changed.')
+    prefix, call = _verify_build_in_dll(dll, discovered)
+    _save_cached_build(cache_path, version, discovered)
+    return discovered, prefix, call, 'discovered'
 
 
 @contextmanager
@@ -304,7 +550,7 @@ def paused_threads(pid, address, extra_ranges=()):
             close(h)
 
 
-def patch(pid, profile, theme_id, suppress_outdated=False, executable=DEFAULT_EXE, *, ignored_pids=None):
+def patch(pid, profile, theme_id, suppress_outdated=False, executable=DEFAULT_EXE, *, ignored_pids=None, cache_path=None):
     with handle(open_process(0x1438, False, pid)) as h:
         identity = process_identity(h, profile, executable)
         if identity is None:
@@ -320,7 +566,7 @@ def patch(pid, profile, theme_id, suppress_outdated=False, executable=DEFAULT_EX
         dll = Path(module.path)
         if dll.resolve().parent not in (exe.parent.resolve(), (exe.parent / dll.parent.name).resolve()):
             raise RuntimeError('The browser DLL is outside the selected Edge installation.')
-        build, prefix, original = original_bytes(dll)
+        build, prefix, original, resolution = resolve_binary(dll, cache_path=cache_path)
         site = module.base + build.call_rva
         current_call = read(h, site, len(original))
         collector_prefix = read(h, module.base + build.collector_rva, len(prefix))
@@ -339,7 +585,7 @@ def patch(pid, profile, theme_id, suppress_outdated=False, executable=DEFAULT_EX
 
         result = {'pid': pid, 'created': stamp, 'theme_id': theme_id, 'edge_build': dll.parent.name,
                   'site': site, 'original_call': original.hex(), 'age_seconds': round(age, 3),
-                  'verified': True, 'outdated_notification_suppressed': suppress_outdated}
+                  'verified': True, 'resolution': resolution, 'outdated_notification_suppressed': suppress_outdated}
         stub = build_stub(theme_id, module.base + build.uninstall_rva)
         if current_call != original:
             # A helper restart should recognize its own patch and leave it in place.
@@ -443,6 +689,7 @@ def watch_edge(event, profile, theme, state_dir, suppress_outdated):
     done, ignored = set(), set()
     failures, retry_at = {}, {}
     protected_handles = {}
+    cache_path = (state_dir / 'discovered-builds.json') if state_dir is not None else None
     try:
         while wait_for_poll(event, protected_handles):
             live = edge_processes()
@@ -461,12 +708,20 @@ def watch_edge(event, profile, theme, state_dir, suppress_outdated):
                 if time.monotonic() < retry_at.get(pid, 0):
                     continue
                 try:
-                    result = patch(pid, profile, theme, suppress_outdated=suppress_outdated, ignored_pids=ignored)
+                    result = patch(pid, profile, theme, suppress_outdated=suppress_outdated,
+                                   ignored_pids=ignored, cache_path=cache_path)
                     if result:
                         done.add(pid)
                         if process := open_process(0x100000, False, pid):  # SYNCHRONIZE
                             protected_handles[pid] = process
                         log(state_dir, {'event': 'protected', **result})
+                except UnsupportedBuildError as error:
+                    message = str(error)
+                    if failures.get(pid) != message:
+                        failures[pid] = message
+                        log(state_dir, {'event': 'not-protected', 'pid': pid, 'error': message, 'details': traceback.format_exc()})
+                    # The loaded msedge.dll will not change during this process's lifetime.
+                    ignored.add(pid)
                 except (OSError, RuntimeError) as error:
                     message = str(error)
                     if failures.get(pid) != message:
@@ -475,6 +730,8 @@ def watch_edge(event, profile, theme, state_dir, suppress_outdated):
                     if getattr(error, 'winerror', None) == 5:
                         # Access denied can be temporary. Keep retrying, especially on a new browser.
                         retry_at[pid] = time.monotonic() + (6 if live[pid] in done else 1.2)
+                    else:
+                        retry_at[pid] = time.monotonic() + 1.0
     finally:
         for process in protected_handles.values():
             close(process)
@@ -486,14 +743,28 @@ def main():
     parser.add_argument('--once', type=int)
     parser.add_argument('--stop', action='store_true')
     parser.add_argument('--check-dll', type=Path)
+    parser.add_argument('--inspect-dll', type=Path)
     parser.add_argument('--list-builds', action='store_true')
     args = parser.parse_args()
     if args.list_builds:
         print('\n'.join(BUILDS))
         return
     if args.check_dll:
-        original_bytes(args.check_dll)
+        resolve_binary(args.check_dll)
         print(args.check_dll.parent.name)
+        return
+    if args.inspect_dll:
+        build, _prefix, call, resolution = resolve_binary(args.inspect_dll)
+        print(json.dumps({
+            'version': args.inspect_dll.parent.name,
+            'resolution': resolution,
+            'sha256': build.sha256,
+            'collector_rva': hex(build.collector_rva),
+            'call_rva': hex(build.call_rva),
+            'uninstall_rva': hex(build.uninstall_rva),
+            'collector_prefix': build.collector_prefix.hex(),
+            'original_call': call.hex(),
+        }, indent=2))
         return
     config = json.loads(args.config.read_text('utf-8-sig'))
     profile = Path(config['profile'])
@@ -513,7 +784,8 @@ def main():
                 require(set_event(h))
         return
     if args.once:
-        result = patch(args.once, profile, theme, suppress_outdated=suppress_outdated, executable=executable)
+        result = patch(args.once, profile, theme, suppress_outdated=suppress_outdated,
+                       executable=executable, cache_path=state_dir / 'discovered-builds.json')
         if result is None:
             raise RuntimeError('The supplied PID is not an eligible browser.')
         print(json.dumps(result))

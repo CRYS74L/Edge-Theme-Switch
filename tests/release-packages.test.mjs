@@ -40,7 +40,10 @@ test('Release 自动和手动包具有独立入口、最小权限、同一主题
         await readFile(new URL('../packages/theme-dark/' + name, import.meta.url)));
     }
     assert.ok((await readFile(path.join(item.directory, 'scripts/configure-theme-retention.ps1'), 'utf8')).includes('Register-ScheduledTask'));
-    assert.ok((await readFile(path.join(item.directory, 'tools/theme-retention/retain.py'), 'utf8')).includes('157.0.4341.60'));
+    const retentionSource = await readFile(path.join(item.directory, 'tools/theme-retention/retain.py'), 'utf8');
+    assert.ok(retentionSource.includes('144.0.3719.128'));
+    assert.ok(retentionSource.includes('157.0.4341.60'));
+    assert.ok(retentionSource.includes('discover_edge_build'));
     assert.ok((await readFile(path.join(item.directory, '安装说明.md'), 'utf8')).includes('二选一'));
     assert.equal(await readFile(path.join(item.directory, 'LICENSE'), 'utf8'),
       await readFile(new URL('../LICENSE', import.meta.url), 'utf8'));
